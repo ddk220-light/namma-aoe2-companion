@@ -2,8 +2,22 @@
 from __future__ import annotations
 
 import logging
+import re
 
 log = logging.getLogger("namma.updater")
+
+_GITHUB_REPO_RE = re.compile(r"^(https://github\.com/[^/]+/[^/]+)", re.IGNORECASE)
+
+
+def _make_source(velopack, releases_url: str):
+    """Use Velopack's GithubSource for GitHub URLs (avoids raw /download 404s)."""
+    url = (releases_url or "").strip().rstrip("/")
+    m = _GITHUB_REPO_RE.match(url)
+    if m and hasattr(velopack, "GithubSource"):
+        repo_url = m.group(1)
+        log.info("Using Velopack GithubSource(%s)", repo_url)
+        return velopack.GithubSource(repo_url, None, False)
+    return url
 
 
 def run_startup_hook() -> None:
@@ -32,7 +46,8 @@ def check_and_apply_update(releases_url: str, *, is_in_match: bool = False) -> d
         return {"status": "skipped", "reason": "velopack_not_installed"}
 
     try:
-        manager = velopack.UpdateManager(releases_url)
+        source = _make_source(velopack, releases_url)
+        manager = velopack.UpdateManager(source)
         info = manager.check_for_updates()
         if not info:
             return {"status": "up_to_date"}

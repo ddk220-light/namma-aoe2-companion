@@ -227,6 +227,7 @@ class OverlayWindow(QWidget):
         )
         self.ws.start()
 
+        self._manual_update_check = False
         # Initial update check & pairing prompt
         QTimer.singleShot(4000, self._check_updates_async)
         if not self.cfg.get("token"):
@@ -330,7 +331,7 @@ class OverlayWindow(QWidget):
 
         btn_row = QHBoxLayout()
         upd_btn = QPushButton("Check update")
-        upd_btn.clicked.connect(self._check_updates_async)
+        upd_btn.clicked.connect(lambda: self._check_updates_async(manual=True))
         diag_btn = QPushButton("Send logs")
         diag_btn.clicked.connect(self.reporter.send_diagnostics_bundle)
         pair_btn = QPushButton("Pair PC")
@@ -363,7 +364,7 @@ class OverlayWindow(QWidget):
         a_pair = QAction("Pair PC (/link_pc)", self)
         a_pair.triggered.connect(self.open_pairing_dialog)
         a_upd = QAction("Check for Updates", self)
-        a_upd.triggered.connect(self._check_updates_async)
+        a_upd.triggered.connect(lambda: self._check_updates_async(manual=True))
         a_diag = QAction("Send Diagnostics", self)
         a_diag.triggered.connect(self.reporter.send_diagnostics_bundle)
         a_quit = QAction("Quit", self)
@@ -571,7 +572,8 @@ class OverlayWindow(QWidget):
         self._handle_ws_status("connecting")
         self.tray.showMessage("NammaCompanion", "PC paired successfully! Connecting…")
 
-    def _check_updates_async(self):
+    def _check_updates_async(self, manual: bool = False):
+        self._manual_update_check = bool(manual)
         releases_url = self.cfg.get("releases_url") or ""
         in_match = self._is_currently_in_match()
 
@@ -590,8 +592,20 @@ class OverlayWindow(QWidget):
         threading.Thread(target=_work, daemon=True).start()
 
     def _handle_update_result(self, res: dict):
-        if res.get("status") == "error":
-            self.reporter.report_async("update_failed", str(res.get("error") or "unknown"), level="WARNING")
+        status = res.get("status")
+        manual = getattr(self, "_manual_update_check", False)
+        self._manual_update_check = False
+        if status == "error":
+            err = str(res.get("error") or "unknown")
+            self.reporter.report_async("update_failed", err, level="WARNING")
+            if manual:
+                self.tray.showMessage("Update Check Failed", err)
+        elif status == "up_to_date" and manual:
+            self.tray.showMessage("NammaCompanion", f"You're up to date (v{APP_VERSION}).")
+        elif status == "deferred" and manual:
+            self.tray.showMessage("Update Ready", "Update will install after your current match.")
+        elif status == "updated":
+            self.tray.showMessage("Updating…", f"Restarting into v{res.get('version')}…")
 
     def _quit(self):
         self.ws.stop()
