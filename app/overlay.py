@@ -1,0 +1,590 @@
+"""PySide6 semi-transparent overlay, first-run pairing wizard, and system tray."""
+from __future__ import annotations
+
+import logging
+import sys
+import threading
+
+from PySide6.QtCore import QObject, QPoint, QRect, Qt, QTimer, Signal
+from PySide6.QtGui import QAction, QColor, QCursor, QIcon, QPainter, QPixmap
+from PySide6.QtWidgets import (
+    QApplication,
+    QCheckBox,
+    QComboBox,
+    QDialog,
+    QFormLayout,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QMessageBox,
+    QPushButton,
+    QSlider,
+    QVBoxLayout,
+    QSystemTrayIcon,
+    QMenu,
+    QWidget,
+)
+
+from . import APP_VERSION
+from . import config as cfg_mod
+from . import discovery, game_state, launcher, updater, ws_client
+
+log = logging.getLogger("namma.overlay")
+
+COLOR_NAMES = {
+    1: "Blue (1)",
+    2: "Red (2)",
+    3: "Green (3)",
+    4: "Yellow (4)",
+    5: "Cyan (5)",
+    6: "Purple (6)",
+    7: "Grey (7)",
+    8: "Orange (8)",
+}
+
+STATUS_DOT = {
+    "connected": ("#27b75e", "Connected"),
+    "connecting": ("#f0ad4e", "Connecting…"),
+    "offline": ("#d9534f", "Offline"),
+    "unpaired": ("#8e9297", "Not paired"),
+}
+
+
+def _make_tray_icon(hex_color: str = "#27b75e") -> QIcon:
+    pm = QPixmap(32, 32)
+    pm.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    p.setBrush(QColor("#1e2124"))
+    p.setPen(QColor(hex_color))
+    p.drawRoundedRect(2, 2, 28, 28, 7, 7)
+    p.setBrush(QColor(hex_color))
+    p.setPen(Qt.PenStyle.NoPen)
+    p.drawEllipse(10, 10, 12, 12)
+    p.end()
+    return QIcon(pm)
+
+
+def _apply_win32_overlay_flags(hwnd: int, click_through: bool, exclude_capture: bool = True) -> None:
+    if sys.platform != "win32" or not hwnd:
+        return
+    try:
+        import ctypes
+        import win32con
+        import win32gui
+
+        ex = win32gui.GetWindowLong(hwnd, win32con.GWL_EXSTYLE)
+        if click_through:
+            ex |= win32con.WS_EX_TRANSPARENT | win32con.WS_EX_LAYERED
+        else:
+            ex &= ~win32con.WS_EX_TRANSPARENT
+        win32gui.SetWindowLong(hwnd, win32con.GWL_EXSTYLE, ex)
+        if exclude_capture:
+            # WDA_EXCLUDEFROMCAPTURE = 0x11 — hides overlay from diagnostic screenshots.
+            ctypes.windll.user32.SetWindowDisplayAffinity(int(hwnd), 0x11)
+    except Exception:
+        pass
+
+
+class Bridge(QObject):
+    ws_event = Signal(dict)
+    ws_status = Signal(str)
+    update_result = Signal(dict)
+
+
+class PairingDialog(QDialog):
+    """First-run wizard to link this PC using the 6-char /link_pc code."""
+
+    def __init__(self, cfg: dict, on_paired, parent=None):
+        super().__init__(parent)
+        self.cfg = cfg
+        self.on_paired = on_paired
+        self.setWindowTitle("Pair NammaPUBobot Companion")
+        self.setMinimumWidth(420)
+        self.setWindowFlags(self.windowFlags() | Qt.WindowType.WindowStaysOnTopHint)
+
+        layout = QVBoxLayout(self)
+        intro = QLabel(
+            "<b>Welcome!</b> Run <code>/link_pc</code> in Discord to get a 6-character code "
+            "(valid for 10 min).<br><br>"
+            "<i>Tip:</i> In AoE2: DE (Steam), set Display Mode to <b>Full Desktop / Borderless</b> "
+            "so the overlay can appear cleanly over menus."
+        )
+        intro.setWordWrap(True)
+        layout.addWidget(intro)
+
+        form = QFormLayout()
+        self.server_input = QLineEdit(cfg.get("server_url") or "")
+        self.server_input.setPlaceholderText("https://your-bot-url (auto-filled when discovery is set)")
+        self.code_input = QLineEdit()
+        self.code_input.setPlaceholderText("e.g. AB3K9Q")
+        self.code_input.setMaxLength(12)
+        form.addRow("Bot Server URL:", self.server_input)
+        form.addRow("Pairing Code:", self.code_input)
+        layout.addLayout(form)
+
+        self.status_lbl = QLabel("")
+        self.status_lbl.setWordWrap(True)
+        layout.addWidget(self.status_lbl)
+
+        btns = QHBoxLayout()
+        self.pair_btn = QPushButton("Pair PC")
+        self.pair_btn.clicked.connect(self._do_pair)
+        close_btn = QPushButton("Later")
+        close_btn.clicked.connect(self.reject)
+        btns.addStretch()
+        btns.addWidget(close_btn)
+        btns.addWidget(self.pair_btn)
+        layout.addLayout(btns)
+
+    def _do_pair(self):
+        server = self.server_input.text().strip().rstrip("/")
+        code = self.code_input.text().strip()
+        if not server or not code:
+            self.status_lbl.setText("Please enter both the server URL and your pairing code.")
+            return
+        self.pair_btn.setEnabled(False)
+        self.status_lbl.setText("Pairing…")
+        ok, res = ws_client.pair_with_server(server, code)
+        self.pair_btn.setEnabled(True)
+        if not ok:
+            self.status_lbl.setText(f"Pairing failed: {res}")
+            return
+        self.on_paired(server, res)
+        self.accept()
+
+
+class OverlayWindow(QWidget):
+    """Semi-transparent always-on-top badge that expands on click/hover."""
+
+    def __init__(self, app: QApplication, cfg: dict, reporter):
+        super().__init__()
+        self.app = app
+        self.cfg = cfg
+        self.reporter = reporter
+        self.bridge = Bridge()
+        self.flags = {
+            "overlay_enabled": True,
+            "auto_join_enabled": True,
+            "auto_type_password_enabled": True,
+            "screenshots_enabled": True,
+        }
+        self.status = "unpaired"
+        self.expanded = False
+        self.in_bot_match = False
+        self._click_through = True
+        self._pending_join = None
+        self._manual_hidden = False
+
+        self.setWindowFlags(
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.Tool
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+
+        self._build_ui()
+        self._apply_opacity()
+        self._position()
+
+        # System tray
+        self.tray = QSystemTrayIcon(_make_tray_icon("#8e9297"), self)
+        self.tray.setToolTip(f"NammaCompanion v{APP_VERSION}")
+        self._build_tray_menu()
+        self.tray.show()
+
+        # Signals
+        self.bridge.ws_event.connect(self._handle_ws_event)
+        self.bridge.ws_status.connect(self._handle_ws_status)
+        self.bridge.update_result.connect(self._handle_update_result)
+
+        # Hover / click-through / auto-hide pollers
+        self._hover_timer = QTimer(self)
+        self._hover_timer.timeout.connect(self._poll_hover)
+        self._hover_timer.start(50)
+
+        self._state_timer = QTimer(self)
+        self._state_timer.timeout.connect(self._poll_game_state)
+        self._state_timer.start(2500)
+
+        self._update_timer = QTimer(self)
+        self._update_timer.timeout.connect(self._check_updates_async)
+        self._update_timer.start(30 * 60 * 1000)
+
+        # WS client
+        self.ws = ws_client.CompanionWSClient(
+            get_config=lambda: self.cfg,
+            on_event=self.bridge.ws_event.emit,
+            on_status=self.bridge.ws_status.emit,
+        )
+        self.ws.start()
+
+        # Initial update check & pairing prompt
+        QTimer.singleShot(4000, self._check_updates_async)
+        if not self.cfg.get("token"):
+            QTimer.singleShot(800, self.open_pairing_dialog)
+
+    # ── UI ───────────────────────────────────────────────────────────────
+    def _build_ui(self):
+        self.root = QVBoxLayout(self)
+        self.root.setContentsMargins(0, 0, 0, 0)
+
+        self.card = QWidget(self)
+        self.card.setObjectName("card")
+        self.card.setStyleSheet(
+            "#card { background-color: rgba(24, 27, 32, 220); "
+            "border: 1px solid rgba(255,255,255,40); border-radius: 10px; color: #f0f0f0; }"
+            "QLabel { color: #f0f0f0; font-size: 12px; }"
+            "QCheckBox { color: #e8e8e8; font-size: 12px; }"
+            "QPushButton { background: #2f3540; color: #fff; border: 1px solid #454d5c; "
+            "border-radius: 6px; padding: 4px 8px; font-size: 11px; }"
+            "QPushButton:hover { background: #3d4554; }"
+            "QComboBox { background: #2f3540; color: #fff; border: 1px solid #454d5c; border-radius: 4px; padding: 2px; }"
+        )
+        card_layout = QVBoxLayout(self.card)
+        card_layout.setContentsMargins(10, 7, 10, 7)
+        card_layout.setSpacing(6)
+
+        # Collapsed header badge
+        header = QHBoxLayout()
+        self.dot_lbl = QLabel("●")
+        self.dot_lbl.setStyleSheet("color: #8e9297; font-size: 13px;")
+        self.status_lbl = QLabel("Namma · Not paired")
+        self.toggle_btn = QPushButton("⚙")
+        self.toggle_btn.setFixedWidth(26)
+        self.toggle_btn.clicked.connect(self._toggle_expanded)
+        header.addWidget(self.dot_lbl)
+        header.addWidget(self.status_lbl)
+        header.addStretch()
+        header.addWidget(self.toggle_btn)
+        card_layout.addLayout(header)
+
+        # Expandable settings drawer
+        self.drawer = QWidget(self.card)
+        d_layout = QVBoxLayout(self.drawer)
+        d_layout.setContentsMargins(2, 4, 2, 2)
+        d_layout.setSpacing(5)
+
+        prefs = self.cfg["prefs"]
+        self.cb_host = QCheckBox("Allow me to be host (Phase 2)")
+        self.cb_host.setChecked(bool(prefs.get("can_host")))
+        self.cb_host.toggled.connect(self._save_prefs)
+
+        self.cb_autojoin = QCheckBox("Auto-launch & join lobby")
+        self.cb_autojoin.setChecked(bool(prefs.get("auto_join", True)))
+        self.cb_autojoin.toggled.connect(self._save_prefs)
+
+        self.cb_shots = QCheckBox("Attach AoE2-only error screenshots")
+        self.cb_shots.setChecked(bool(prefs.get("screenshots_enabled", True)))
+        self.cb_shots.toggled.connect(self._save_prefs)
+
+        pw_row = QHBoxLayout()
+        pw_row.addWidget(QLabel("Password:"))
+        self.pw_combo = QComboBox()
+        self.pw_combo.addItem("Copy to clipboard", "clipboard")
+        self.pw_combo.addItem("Auto-type (exp.)", "autotype")
+        idx = self.pw_combo.findData(prefs.get("password_mode", "clipboard"))
+        self.pw_combo.setCurrentIndex(max(0, idx))
+        self.pw_combo.currentIndexChanged.connect(self._save_prefs)
+        pw_row.addWidget(self.pw_combo)
+
+        col_row = QHBoxLayout()
+        col_row.addWidget(QLabel("Fav color:"))
+        self.color_combo = QComboBox()
+        for cid, cname in COLOR_NAMES.items():
+            self.color_combo.addItem(cname, cid)
+        fav = (prefs.get("color_prefs") or [1])[0]
+        self.color_combo.setCurrentIndex(max(0, self.color_combo.findData(fav)))
+        self.color_combo.currentIndexChanged.connect(self._save_prefs)
+        col_row.addWidget(self.color_combo)
+
+        corner_row = QHBoxLayout()
+        corner_row.addWidget(QLabel("Corner:"))
+        self.corner_combo = QComboBox()
+        for label, key in [
+            ("Top right", "top_right"),
+            ("Top left", "top_left"),
+            ("Bottom right", "bottom_right"),
+            ("Bottom left", "bottom_left"),
+        ]:
+            self.corner_combo.addItem(label, key)
+        self.corner_combo.setCurrentIndex(max(0, self.corner_combo.findData(prefs.get("overlay_corner", "top_right"))))
+        self.corner_combo.currentIndexChanged.connect(self._save_prefs)
+        corner_row.addWidget(self.corner_combo)
+
+        op_row = QHBoxLayout()
+        op_row.addWidget(QLabel("Opacity:"))
+        self.op_slider = QSlider(Qt.Orientation.Horizontal)
+        self.op_slider.setRange(35, 100)
+        self.op_slider.setValue(int(float(prefs.get("overlay_opacity", 0.65)) * 100))
+        self.op_slider.valueChanged.connect(self._save_prefs)
+        op_row.addWidget(self.op_slider)
+
+        btn_row = QHBoxLayout()
+        upd_btn = QPushButton("Check update")
+        upd_btn.clicked.connect(self._check_updates_async)
+        diag_btn = QPushButton("Send logs")
+        diag_btn.clicked.connect(self.reporter.send_diagnostics_bundle)
+        pair_btn = QPushButton("Pair PC")
+        pair_btn.clicked.connect(self.open_pairing_dialog)
+        btn_row.addWidget(upd_btn)
+        btn_row.addWidget(diag_btn)
+        btn_row.addWidget(pair_btn)
+
+        ver_lbl = QLabel(f"v{APP_VERSION} · Steam AoE2: DE")
+        ver_lbl.setStyleSheet("color: #9aa0a6; font-size: 10px;")
+
+        for w in (self.cb_host, self.cb_autojoin, self.cb_shots):
+            d_layout.addWidget(w)
+        d_layout.addLayout(pw_row)
+        d_layout.addLayout(col_row)
+        d_layout.addLayout(corner_row)
+        d_layout.addLayout(op_row)
+        d_layout.addLayout(btn_row)
+        d_layout.addWidget(ver_lbl)
+
+        self.drawer.setVisible(False)
+        card_layout.addWidget(self.drawer)
+        self.root.addWidget(self.card)
+        self.adjustSize()
+
+    def _build_tray_menu(self):
+        menu = QMenu()
+        a_toggle = QAction("Show / Hide Overlay", self)
+        a_toggle.triggered.connect(self._toggle_manual_hide)
+        a_pair = QAction("Pair PC (/link_pc)", self)
+        a_pair.triggered.connect(self.open_pairing_dialog)
+        a_upd = QAction("Check for Updates", self)
+        a_upd.triggered.connect(self._check_updates_async)
+        a_diag = QAction("Send Diagnostics", self)
+        a_diag.triggered.connect(self.reporter.send_diagnostics_bundle)
+        a_quit = QAction("Quit", self)
+        a_quit.triggered.connect(self._quit)
+        for a in (a_toggle, a_pair, a_upd, a_diag):
+            menu.addAction(a)
+        menu.addSeparator()
+        menu.addAction(a_quit)
+        self.tray.setContextMenu(menu)
+        self.tray.activated.connect(self._on_tray_activated)
+
+    # ── Behavior ─────────────────────────────────────────────────────────
+    def _on_tray_activated(self, reason):
+        if reason == QSystemTrayIcon.ActivationReason.DoubleClick:
+            self._toggle_manual_hide()
+
+    def _toggle_manual_hide(self):
+        self._manual_hidden = not self._manual_hidden
+        self._poll_game_state()
+
+    def _toggle_expanded(self):
+        self.expanded = not self.expanded
+        self.drawer.setVisible(self.expanded)
+        self.adjustSize()
+        self._position()
+        self._apply_opacity()
+        self._set_click_through(False if self.expanded else True)
+
+    def _apply_opacity(self):
+        base = float(self.cfg["prefs"].get("overlay_opacity", 0.65))
+        self.setWindowOpacity(1.0 if self.expanded else base)
+
+    def _position(self):
+        screen = self.app.primaryScreen()
+        if not screen:
+            return
+        geo = screen.availableGeometry()
+        margin = 16
+        corner = self.cfg["prefs"].get("overlay_corner", "top_right")
+        x = geo.right() - self.width() - margin if "right" in corner else geo.left() + margin
+        y = geo.bottom() - self.height() - margin if "bottom" in corner else geo.top() + margin
+        self.move(x, y)
+
+    def _set_click_through(self, enabled: bool):
+        if self._click_through == enabled:
+            return
+        self._click_through = enabled
+        _apply_win32_overlay_flags(int(self.winId()), click_through=enabled, exclude_capture=True)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        _apply_win32_overlay_flags(int(self.winId()), click_through=self._click_through, exclude_capture=True)
+
+    def _poll_hover(self):
+        if not self.isVisible():
+            return
+        pos = QCursor.pos()
+        inside = self.frameGeometry().contains(pos)
+        if inside or self.expanded:
+            self._set_click_through(False)
+            if not self.expanded:
+                self.setWindowOpacity(1.0)
+        else:
+            self._set_click_through(True)
+            self._apply_opacity()
+
+    def _is_currently_in_match(self, external_flag: bool = False) -> bool:
+        return bool(self.in_bot_match or external_flag or game_state.is_record_file_active())
+
+    def _poll_game_state(self):
+        if not self.flags.get("overlay_enabled", True) or self._manual_hidden:
+            self.hide()
+            return
+        win = game_state.get_aoe2_window_info()
+        in_game = self._is_currently_in_match()
+        should_show = win["running"] and not win["minimized"] and not in_game
+        if self.expanded:
+            should_show = True
+        if should_show and not self.isVisible():
+            self.show()
+            self._position()
+        elif not should_show and self.isVisible():
+            self.hide()
+
+    def _save_prefs(self):
+        fav = int(self.color_combo.currentData())
+        order = [fav] + [c for c in range(1, 9) if c != fav]
+        prefs = {
+            "can_host": self.cb_host.isChecked(),
+            "auto_join": self.cb_autojoin.isChecked(),
+            "screenshots_enabled": self.cb_shots.isChecked(),
+            "password_mode": self.pw_combo.currentData(),
+            "color_prefs": order,
+            "overlay_corner": self.corner_combo.currentData(),
+            "overlay_opacity": round(self.op_slider.value() / 100.0, 2),
+        }
+        self.cfg["prefs"].update(prefs)
+        cfg_mod.save_config(self.cfg)
+        self.ws.send_prefs(self.cfg["prefs"])
+        self._apply_opacity()
+        self._position()
+
+    # ── Events & Actions ─────────────────────────────────────────────────
+    def _handle_ws_status(self, status: str):
+        self.status = status
+        color, label = STATUS_DOT.get(status, ("#8e9297", status))
+        self.dot_lbl.setStyleSheet(f"color: {color}; font-size: 13px;")
+        self.status_lbl.setText(f"Namma · {label}")
+        self.tray.setIcon(_make_tray_icon(color))
+        self.tray.setToolTip(f"NammaCompanion v{APP_VERSION} — {label}")
+        self.adjustSize()
+        self._position()
+
+    def _handle_ws_event(self, msg: dict):
+        mtype = msg.get("type")
+        if mtype in ("welcome", "flags"):
+            if isinstance(msg.get("flags"), dict):
+                self.flags.update(msg["flags"])
+                self.reporter.screenshots_allowed = bool(self.flags.get("screenshots_enabled", True))
+        elif mtype == "unlinked":
+            self.cfg = cfg_mod.clear_pairing(self.cfg)
+            self.tray.showMessage("NammaCompanion", "This PC was unlinked. Run /link_pc to re-pair.")
+        elif mtype == "upgrade_required":
+            self.tray.showMessage("NammaCompanion", "Update required — checking GitHub Releases…")
+            self._check_updates_async()
+        elif mtype == "match_ready":
+            self.tray.showMessage(
+                "Namma Match Ready!",
+                f"Lobby: {msg.get('lobby_name')} · waiting for host to open the lobby.",
+            )
+            self._manual_hidden = False
+            self.show()
+            self._position()
+        elif mtype == "join_lobby":
+            self._on_join_lobby(msg)
+        elif mtype == "match_started":
+            self.in_bot_match = True
+            self.hide()
+        elif mtype == "match_ended":
+            self.in_bot_match = False
+            self._poll_game_state()
+
+    def _on_join_lobby(self, msg: dict):
+        game_id = msg.get("game_id")
+        password = msg.get("password") or ""
+        if not game_id:
+            return
+        prefs = self.cfg.get("prefs") or {}
+        if not prefs.get("auto_join", True) or not self.flags.get("auto_join_enabled", True):
+            self.tray.showMessage("Namma Lobby Ready", f"Lobby detected (ID {game_id}). Auto-join is off.")
+            return
+
+        if self._is_currently_in_match(bool(msg.get("in_external_match"))):
+            reply = QMessageBox.question(
+                None,
+                "Namma Match Ready",
+                f"You appear to be in a game. Join lobby {game_id} now?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                return
+
+        self._execute_join(int(game_id), password)
+
+    def _execute_join(self, game_id: int, password: str):
+        if password:
+            launcher.copy_to_clipboard(password, self.app)
+        ok = launcher.launch_aoe2_protocol(game_id)
+        if not ok:
+            shot = game_state.capture_aoe2_client_jpeg()
+            self.reporter.report_async("join_launch_failed", f"aoe2de://0/{game_id} failed", screenshot_bytes=shot)
+            self.tray.showMessage("NammaCompanion", f"Could not launch lobby {game_id}.")
+            return
+        if password:
+            pw_mode = (self.cfg.get("prefs") or {}).get("password_mode", "clipboard")
+            if pw_mode == "autotype" and self.flags.get("auto_type_password_enabled", True):
+                threading.Thread(target=self._run_autotype, args=(password,), daemon=True).start()
+            else:
+                self.tray.showMessage("Joining Lobby", "Password copied — press Ctrl+V then Enter when prompted.")
+
+    def _run_autotype(self, password: str):
+        ok, reason = launcher.experimental_autotype_password(password)
+        if not ok:
+            shot = game_state.capture_aoe2_client_jpeg()
+            self.reporter.report_async(
+                "autotype_failed",
+                f"Experimental password auto-type failed: {reason}",
+                level="WARNING",
+                screenshot_bytes=shot,
+            )
+
+    def open_pairing_dialog(self):
+        dlg = PairingDialog(self.cfg, self._on_paired, self)
+        dlg.exec()
+
+    def _on_paired(self, server_url: str, data: dict):
+        self.cfg["server_url"] = server_url
+        self.cfg["token"] = data.get("token") or ""
+        self.cfg["device_id"] = data.get("device_id") or ""
+        self.cfg["user_id"] = data.get("user_id")
+        if isinstance(data.get("flags"), dict):
+            self.flags.update(data["flags"])
+        cfg_mod.save_config(self.cfg)
+        self.tray.showMessage("NammaCompanion", "PC paired successfully! Waiting for matches.")
+
+    def _check_updates_async(self):
+        releases_url = self.cfg.get("releases_url") or ""
+        in_match = self._is_currently_in_match()
+
+        def _work():
+            if self.cfg.get("discovery_url"):
+                d = discovery.fetch_discovery(self.cfg["discovery_url"])
+                if d:
+                    new_cfg, d_flags = discovery.apply_discovery(self.cfg, d)
+                    self.cfg.update(new_cfg)
+                    cfg_mod.save_config(self.cfg)
+                    if d_flags:
+                        self.flags.update(d_flags)
+            res = updater.check_and_apply_update(self.cfg.get("releases_url") or releases_url, is_in_match=in_match)
+            self.bridge.update_result.emit(res)
+
+        threading.Thread(target=_work, daemon=True).start()
+
+    def _handle_update_result(self, res: dict):
+        if res.get("status") == "error":
+            self.reporter.report_async("update_failed", str(res.get("error") or "unknown"), level="WARNING")
+
+    def _quit(self):
+        self.ws.stop()
+        self.tray.hide()
+        self.app.quit()

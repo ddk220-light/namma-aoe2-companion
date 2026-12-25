@@ -1,0 +1,65 @@
+name: Build & Release Windows Companion
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Extract version from tag
+        id: ver
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $v = $tag -replace '^v', ''
+          "version=$v" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Install dependencies + PyInstaller
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller pytest
+
+      - name: Run unit tests
+        run: pytest tests/ -v
+
+      - name: Build onedir bundle (required by Velopack)
+        run: |
+          pyinstaller --onedir --noconsole --name NammaCompanion main.py
+
+      - name: Install Velopack CLI (vpk)
+        run: dotnet tool install -g vpk
+
+      - name: Pack installer & update packages
+        run: |
+          vpk pack `
+            --packId NammaCompanion `
+            --packVersion "${{ steps.ver.outputs.version }}" `
+            --packDir dist/NammaCompanion `
+            --mainExe NammaCompanion.exe `
+            --packTitle "Namma AoE2 Companion" `
+            --outputDir Releases
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            Releases/NammaCompanion-win-Setup.exe
+            Releases/*.nupkg
+            Releases/releases.win.json
+          generate_release_notes: true
