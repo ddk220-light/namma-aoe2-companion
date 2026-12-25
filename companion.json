@@ -1,5 +1,5 @@
 {
-  "server_url": "",
+  "server_url": "https://nammapubobot-production.up.railway.app",
   "releases_url": "https://github.com/ddk220-light/namma-aoe2-companion/releases/latest/download",
   "min_version": "0.1.0",
   "flags": {
