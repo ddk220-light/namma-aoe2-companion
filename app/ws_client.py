@@ -24,25 +24,40 @@ def http_to_ws_url(server_url: str) -> str:
 
 def pair_with_server(server_url: str, code: str) -> tuple[bool, dict | str]:
     base = (server_url or "").strip().rstrip("/")
+    clean_code = "".join(ch for ch in str(code or "") if ch.isalnum()).upper()
     if not base:
+        log.warning("pair_with_server called with empty server_url")
         return False, "Server URL is not configured yet."
+    if not clean_code:
+        log.warning("pair_with_server called with empty pairing code")
+        return False, "Please enter your 6-character pairing code from /link_pc."
+    url = f"{base}/api/client/pair"
+    log.info("Pairing request -> %s (code_len=%d)", url, len(clean_code))
     try:
         import requests
         resp = requests.post(
-            f"{base}/api/client/pair",
+            url,
             json={
-                "code": code.strip(),
+                "code": clean_code,
                 "device_name": platform.node() or "Windows PC",
                 "app_version": APP_VERSION,
             },
             timeout=10.0,
             headers={"User-Agent": f"NammaCompanion/{APP_VERSION}"},
         )
-        data = resp.json() if resp.headers.get("content-type", "").startswith("application/json") else {}
+        ct = resp.headers.get("content-type", "")
+        data = resp.json() if "json" in ct.lower() else {}
         if resp.status_code != 200:
-            return False, data.get("error") or f"HTTP {resp.status_code}"
+            err = data.get("error") or f"HTTP {resp.status_code}"
+            log.warning("Pairing failed: status=%s error=%s", resp.status_code, err)
+            return False, err
+        if not data.get("token"):
+            log.warning("Pairing returned 200 without token: keys=%s", list(data.keys()))
+            return False, "Server returned no device token."
+        log.info("Pairing succeeded: device_id=%s user_id=%s", data.get("device_id"), data.get("user_id"))
         return True, data
     except Exception as e:
+        log.exception("Pairing exception: %s", e)
         return False, str(e)
 
 

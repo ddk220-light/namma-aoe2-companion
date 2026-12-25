@@ -129,7 +129,9 @@ class PairingDialog(QDialog):
 
         btns = QHBoxLayout()
         self.pair_btn = QPushButton("Pair PC")
+        self.pair_btn.setDefault(True)
         self.pair_btn.clicked.connect(self._do_pair)
+        self.code_input.returnPressed.connect(self._do_pair)
         close_btn = QPushButton("Later")
         close_btn.clicked.connect(self.reject)
         btns.addStretch()
@@ -139,15 +141,20 @@ class PairingDialog(QDialog):
 
     def _do_pair(self):
         server = self.server_input.text().strip().rstrip("/")
-        code = self.code_input.text().strip()
+        code = "".join(ch for ch in self.code_input.text() if ch.isalnum()).upper()
         if not server or not code:
+            self.status_lbl.setStyleSheet("color: #d9534f;")
             self.status_lbl.setText("Please enter both the server URL and your pairing code.")
             return
+        self.code_input.setText(code)
         self.pair_btn.setEnabled(False)
+        self.status_lbl.setStyleSheet("color: #e8e8e8;")
         self.status_lbl.setText("Pairing…")
+        QApplication.processEvents()
         ok, res = ws_client.pair_with_server(server, code)
         self.pair_btn.setEnabled(True)
         if not ok:
+            self.status_lbl.setStyleSheet("color: #d9534f;")
             self.status_lbl.setText(f"Pairing failed: {res}")
             return
         self.on_paired(server, res)
@@ -560,7 +567,9 @@ class OverlayWindow(QWidget):
         if isinstance(data.get("flags"), dict):
             self.flags.update(data["flags"])
         cfg_mod.save_config(self.cfg)
-        self.tray.showMessage("NammaCompanion", "PC paired successfully! Waiting for matches.")
+        log.info("Saved pairing config for user_id=%s device_id=%s", self.cfg["user_id"], self.cfg["device_id"])
+        self._handle_ws_status("connecting")
+        self.tray.showMessage("NammaCompanion", "PC paired successfully! Connecting…")
 
     def _check_updates_async(self):
         releases_url = self.cfg.get("releases_url") or ""
