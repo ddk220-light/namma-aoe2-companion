@@ -10,13 +10,18 @@ _GITHUB_REPO_RE = re.compile(r"^(https://github\.com/[^/]+/[^/]+)", re.IGNORECAS
 
 
 def _make_source(velopack, releases_url: str):
-    """Use Velopack's GithubSource for GitHub URLs (avoids raw /download 404s)."""
+    """Use Velopack's HttpSource against releases/latest/download (CDN, zero API rate limit).
+
+    Passing a raw github.com URL or GithubSource hits api.github.com (60 req/hr unauthenticated
+    limit -> HTTP 403). HttpSource fetches releases.win.json directly from GitHub's release CDN.
+    """
     url = (releases_url or "").strip().rstrip("/")
     m = _GITHUB_REPO_RE.match(url)
-    if m and hasattr(velopack, "GithubSource"):
-        repo_url = m.group(1)
-        log.info("Using Velopack GithubSource(%s)", repo_url)
-        return velopack.GithubSource(repo_url, None, False)
+    if m and "/releases/" not in url.lower():
+        url = m.group(1) + "/releases/latest/download"
+    if hasattr(velopack, "HttpSource"):
+        log.info("Using Velopack HttpSource(%s)", url)
+        return velopack.HttpSource(url)
     return url
 
 
