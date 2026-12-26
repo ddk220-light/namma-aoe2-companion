@@ -12,6 +12,25 @@ AOE2_WINDOW_TITLES = ("Age of Empires II: Definitive Edition",)
 MAX_SCREENSHOT_BYTES = 250 * 1024  # ~250 KB target for diagnostics
 RECORD_ACTIVE_SECONDS = 60
 
+_dpi_initialized = False
+
+
+def ensure_dpi_aware() -> None:
+    """Make Win32 rects, mss capture, OCR boxes, and pyautogui clicks share one coordinate space."""
+    global _dpi_initialized
+    if _dpi_initialized or sys.platform != "win32":
+        return
+    _dpi_initialized = True
+    try:
+        import ctypes
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)  # PROCESS_PER_MONITOR_DPI_AWARE
+    except Exception:
+        try:
+            import ctypes
+            ctypes.windll.user32.SetProcessDPIAware()
+        except Exception:
+            pass
+
 
 def find_savegame_dirs() -> list[Path]:
     """Return candidate Steam AoE2: DE savegame directories for the current user."""
@@ -64,6 +83,7 @@ def get_aoe2_window_info() -> dict:
     }
     if sys.platform != "win32":
         return info
+    ensure_dpi_aware()
     try:
         import win32gui
         import win32process

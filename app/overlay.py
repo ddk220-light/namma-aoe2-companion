@@ -27,7 +27,7 @@ from PySide6.QtWidgets import (
 
 from . import APP_VERSION
 from . import config as cfg_mod
-from . import discovery, game_state, launcher, updater, ws_client
+from . import discovery, game_state, host_macro, launcher, updater, ws_client
 
 log = logging.getLogger("namma.overlay")
 
@@ -275,7 +275,7 @@ class OverlayWindow(QWidget):
         d_layout.setSpacing(5)
 
         prefs = self.cfg["prefs"]
-        self.cb_host = QCheckBox("Allow me to be host (Phase 2)")
+        self.cb_host = QCheckBox("Allow me to be host")
         self.cb_host.setChecked(bool(prefs.get("can_host")))
         self.cb_host.toggled.connect(self._save_prefs)
 
@@ -297,15 +297,35 @@ class OverlayWindow(QWidget):
         self.pw_combo.currentIndexChanged.connect(self._save_prefs)
         pw_row.addWidget(self.pw_combo)
 
+        reg_row = QHBoxLayout()
+        reg_row.addWidget(QLabel("Region:"))
+        self.region_combo = QComboBox()
+        self.region_combo.addItem("India", "india")
+        self.region_combo.addItem("US", "us")
+        ridx = self.region_combo.findData(prefs.get("region", "india"))
+        self.region_combo.setCurrentIndex(max(0, ridx))
+        self.region_combo.currentIndexChanged.connect(self._save_prefs)
+        reg_row.addWidget(self.region_combo)
+
         col_row = QHBoxLayout()
-        col_row.addWidget(QLabel("Fav color:"))
+        col_row.addWidget(QLabel("Color 1st:"))
         self.color_combo = QComboBox()
         for cid, cname in COLOR_NAMES.items():
             self.color_combo.addItem(cname, cid)
-        fav = (prefs.get("color_prefs") or [1])[0]
-        self.color_combo.setCurrentIndex(max(0, self.color_combo.findData(fav)))
+        prefs_colors = prefs.get("color_prefs") or [1, 2]
+        self.color_combo.setCurrentIndex(max(0, self.color_combo.findData(prefs_colors[0])))
         self.color_combo.currentIndexChanged.connect(self._save_prefs)
         col_row.addWidget(self.color_combo)
+
+        col2_row = QHBoxLayout()
+        col2_row.addWidget(QLabel("Color 2nd:"))
+        self.color2_combo = QComboBox()
+        for cid, cname in COLOR_NAMES.items():
+            self.color2_combo.addItem(cname, cid)
+        fav2 = prefs_colors[1] if len(prefs_colors) > 1 else 2
+        self.color2_combo.setCurrentIndex(max(0, self.color2_combo.findData(fav2)))
+        self.color2_combo.currentIndexChanged.connect(self._save_prefs)
+        col2_row.addWidget(self.color2_combo)
 
         corner_row = QHBoxLayout()
         corner_row.addWidget(QLabel("Corner:"))
@@ -346,7 +366,9 @@ class OverlayWindow(QWidget):
         for w in (self.cb_host, self.cb_autojoin, self.cb_shots):
             d_layout.addWidget(w)
         d_layout.addLayout(pw_row)
+        d_layout.addLayout(reg_row)
         d_layout.addLayout(col_row)
+        d_layout.addLayout(col2_row)
         d_layout.addLayout(corner_row)
         d_layout.addLayout(op_row)
         d_layout.addLayout(btn_row)
@@ -450,13 +472,16 @@ class OverlayWindow(QWidget):
             self.hide()
 
     def _save_prefs(self):
-        fav = int(self.color_combo.currentData())
-        order = [fav] + [c for c in range(1, 9) if c != fav]
+        fav1 = int(self.color_combo.currentData())
+        fav2 = int(self.color2_combo.currentData())
+        order = [fav1] + ([fav2] if fav2 != fav1 else [])
+        order += [c for c in range(1, 9) if c not in order]
         prefs = {
             "can_host": self.cb_host.isChecked(),
             "auto_join": self.cb_autojoin.isChecked(),
             "screenshots_enabled": self.cb_shots.isChecked(),
             "password_mode": self.pw_combo.currentData(),
+            "region": self.region_combo.currentData(),
             "color_prefs": order,
             "overlay_corner": self.corner_combo.currentData(),
             "overlay_opacity": round(self.op_slider.value() / 100.0, 2),
@@ -500,6 +525,8 @@ class OverlayWindow(QWidget):
             self._position()
         elif mtype == "join_lobby":
             self._on_join_lobby(msg)
+        elif mtype == "create_lobby":
+            self._on_create_lobby(msg)
         elif mtype == "match_started":
             self.in_bot_match = True
             self.hide()
@@ -528,6 +555,50 @@ class OverlayWindow(QWidget):
                 return
 
         self._execute_join(int(game_id), password)
+
+    def _on_create_lobby(self, msg: dict):
+        match_id = msg.get("match_id")
+        lobby_name = msg.get("lobby_name") or f"namma-{match_id}"
+        password = msg.get("password") or ""
+        server_region = msg.get("server_region") or "Central India"
+        if not self.flags.get("auto_create_lobby_enabled", False):
+            log.info("Ignoring create_lobby (flag auto_create_lobby_enabled is off)")
+            return
+        if not (self.cfg.get("prefs") or {}).get("can_host"):
+            self.ws.send_json({"type": "host_failed", "match_id": match_id, "reason": "can_host_off"})
+            return
+        if self._is_currently_in_match(False):
+            reply = QMessageBox.question(
+                None,
+                "Host Namma Lobby?",
+                f"You were selected to host {lobby_name} ({server_region}), but you appear to be in a game. Leave and host now?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                self.ws.send_json({"type": "host_failed", "match_id": match_id, "reason": "host_busy_in_match"})
+                return
+
+        req = host_macro.HostRequest(
+            lobby_name=lobby_name,
+            password=password,
+            server_region=server_region,
+            map_name=msg.get("map_name"),
+            player_count=int(msg.get("player_count") or 8),
+        )
+        self.tray.showMessage("Hosting Lobby", f"Creating {lobby_name} ({server_region})…")
+        threading.Thread(target=self._run_host_macro, args=(match_id, req), daemon=True).start()
+
+    def _run_host_macro(self, match_id, req: host_macro.HostRequest):
+        ok, detail, shot = host_macro.create_lobby(req, dry_run=False)
+        if not ok:
+            log.warning("Host macro failed for match=%s: %s", match_id, detail)
+            self.ws.send_json({"type": "host_failed", "match_id": match_id, "reason": detail})
+            self.reporter.report_async(
+                "host_macro_failed",
+                f"Failed to create {req.lobby_name} ({req.server_region}): {detail}",
+                level="WARNING",
+                screenshot_bytes=shot,
+            )
 
     def _execute_join(self, game_id: int, password: str):
         if password:

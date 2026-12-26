@@ -97,6 +97,14 @@ class CompanionWSClient:
         except Exception:
             pass
 
+    def send_json(self, obj: dict) -> None:
+        if not self._loop or not self._ws:
+            return
+        try:
+            asyncio.run_coroutine_threadsafe(self._ws.send(json.dumps(obj)), self._loop)
+        except Exception:
+            pass
+
     def _run_thread(self) -> None:
         self._loop = asyncio.new_event_loop()
         asyncio.set_event_loop(self._loop)
