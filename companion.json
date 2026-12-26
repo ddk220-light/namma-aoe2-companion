@@ -3,11 +3,12 @@
   "releases_url": "https://github.com/ddk220-light/namma-aoe2-companion/releases/latest/download",
   "min_version": "0.1.0",
   "flags": {
-    "overlay_enabled": true,
-    "auto_join_enabled": true,
-    "auto_type_password_enabled": true,
+    "app_disabled": true,
+    "overlay_enabled": false,
+    "auto_join_enabled": false,
+    "auto_type_password_enabled": false,
     "auto_create_lobby_enabled": false,
     "auto_set_team_color_enabled": false,
-    "screenshots_enabled": true
+    "screenshots_enabled": false
   }
 }
