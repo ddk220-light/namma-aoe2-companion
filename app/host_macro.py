@@ -146,7 +146,7 @@ def create_lobby(req: HostRequest, *, dry_run: bool = False) -> tuple[bool, str,
     if sys.platform != "win32":
         return False, "host_macro_windows_only", None
 
-    if not _focus_aoe2(timeout=20.0):
+    if not _focus_aoe2(timeout=60.0):
         return False, "aoe2_not_running_or_not_focused", None
 
     hits, rect = screen_ocr.ocr_aoe2_screen()

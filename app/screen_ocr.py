@@ -120,7 +120,7 @@ def ocr_image_file(image_path: str | Path, offset_x: int = 0, offset_y: int = 0)
         raw = (proc.stdout or "").strip()
         if not raw:
             return []
-        data = json.loads(raw)
+        data = json.loads(raw, strict=False)
         if isinstance(data, dict):
             data = [data]
         hits: list[TextHit] = []
