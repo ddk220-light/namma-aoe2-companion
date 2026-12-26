@@ -6,8 +6,8 @@
     "overlay_enabled": true,
     "auto_join_enabled": true,
     "auto_type_password_enabled": true,
-    "auto_create_lobby_enabled": true,
-    "auto_set_team_color_enabled": true,
+    "auto_create_lobby_enabled": false,
+    "auto_set_team_color_enabled": false,
     "screenshots_enabled": true
   }
 }

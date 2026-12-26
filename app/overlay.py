@@ -454,6 +454,10 @@ class OverlayWindow(QWidget):
             self._apply_opacity()
 
     def _is_currently_in_match(self, external_flag: bool = False) -> bool:
+        win = game_state.get_aoe2_window_info()
+        if not win["running"]:
+            self.in_bot_match = False
+            return False
         return bool(self.in_bot_match or external_flag or game_state.is_record_file_active())
 
     def _poll_game_state(self):
@@ -516,6 +520,7 @@ class OverlayWindow(QWidget):
             self.tray.showMessage("NammaCompanion", "Update required — checking GitHub Releases…")
             self._check_updates_async()
         elif mtype == "match_ready":
+            self.in_bot_match = False
             self.tray.showMessage(
                 "Namma Match Ready!",
                 f"Lobby: {msg.get('lobby_name')} · waiting for host to open the lobby.",

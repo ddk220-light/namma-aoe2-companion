@@ -10,7 +10,7 @@ from pathlib import Path
 AOE2_EXE_NAME = "AoE2DE_s.exe"
 AOE2_WINDOW_TITLES = ("Age of Empires II: Definitive Edition",)
 MAX_SCREENSHOT_BYTES = 250 * 1024  # ~250 KB target for diagnostics
-RECORD_ACTIVE_SECONDS = 60
+RECORD_ACTIVE_SECONDS = 15
 
 _dpi_initialized = False
 
@@ -52,11 +52,9 @@ def find_savegame_dirs() -> list[Path]:
 
 
 def is_record_file_active(max_age_seconds: int = RECORD_ACTIVE_SECONDS) -> bool:
-    """True when the newest .aoe2record file was modified within ``max_age_seconds``.
-
-    AoE2: DE flushes the active match replay continuously during gameplay, so
-    this reliably catches ranked/custom matches the bot doesn't know about.
-    """
+    """True when AoE2: DE is running AND a .aoe2record was modified within ``max_age_seconds``."""
+    if sys.platform == "win32" and not get_aoe2_window_info().get("running"):
+        return False
     now = time.time()
     for sg in find_savegame_dirs():
         try:
