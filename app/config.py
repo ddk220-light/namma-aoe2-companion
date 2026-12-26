@@ -16,6 +16,7 @@ DEFAULT_PREFS = {
     "color_prefs": [1, 2, 3, 4, 5, 6, 7, 8],
     "overlay_opacity": 0.65,
     "overlay_corner": "top_right",
+    "overlay_pos": None,           # optional [x, y] saved when dragged
     "overlay_hotkey": "Ctrl+Shift+N",
     "screenshots_enabled": True,
 }

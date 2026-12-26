@@ -183,6 +183,7 @@ class OverlayWindow(QWidget):
         self._click_through = True
         self._pending_join = None
         self._manual_hidden = False
+        self._drag_offset = None
 
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
@@ -256,18 +257,29 @@ class OverlayWindow(QWidget):
         card_layout.setContentsMargins(10, 7, 10, 7)
         card_layout.setSpacing(6)
 
-        # Collapsed header badge
+        # Collapsed header badge (drag anywhere on header to move)
         header = QHBoxLayout()
         self.dot_lbl = QLabel("●")
         self.dot_lbl.setStyleSheet("color: #8e9297; font-size: 13px;")
         self.status_lbl = QLabel("Namma · Not paired")
+        self.status_lbl.setToolTip("Drag to move overlay")
         self.toggle_btn = QPushButton("⚙")
         self.toggle_btn.setFixedWidth(26)
+        self.toggle_btn.setToolTip("Settings")
         self.toggle_btn.clicked.connect(self._toggle_expanded)
+        self.hide_top_btn = QPushButton("Hide")
+        self.hide_top_btn.setToolTip("Hide overlay (re-open from system tray)")
+        self.hide_top_btn.setStyleSheet(
+            "QPushButton { background: #5a2a2a; color: #fff; border: 1px solid #8c4040; "
+            "border-radius: 6px; padding: 3px 8px; font-size: 11px; font-weight: bold; }"
+            "QPushButton:hover { background: #7a3535; }"
+        )
+        self.hide_top_btn.clicked.connect(self._hide_from_overlay)
         header.addWidget(self.dot_lbl)
         header.addWidget(self.status_lbl)
         header.addStretch()
         header.addWidget(self.toggle_btn)
+        header.addWidget(self.hide_top_btn)
         card_layout.addLayout(header)
 
         # Expandable settings drawer
@@ -334,7 +346,7 @@ class OverlayWindow(QWidget):
         ]:
             self.corner_combo.addItem(label, key)
         self.corner_combo.setCurrentIndex(max(0, self.corner_combo.findData(prefs.get("overlay_corner", "top_right"))))
-        self.corner_combo.currentIndexChanged.connect(self._save_prefs)
+        self.corner_combo.currentIndexChanged.connect(self._on_corner_changed)
         corner_row.addWidget(self.corner_combo)
 
         op_row = QHBoxLayout()
@@ -361,7 +373,15 @@ class OverlayWindow(QWidget):
         self.update_status_lbl.setStyleSheet("color: #9aa0a6; font-size: 11px;")
         self.update_status_lbl.setVisible(False)
 
-        ver_lbl = QLabel(f"v{APP_VERSION} · Steam AoE2: DE")
+        self.hide_drawer_btn = QPushButton("Hide Overlay")
+        self.hide_drawer_btn.setStyleSheet(
+            "QPushButton { background: #6e2d2d; color: #fff; border: 1px solid #a04444; "
+            "border-radius: 6px; padding: 6px 10px; font-size: 12px; font-weight: bold; }"
+            "QPushButton:hover { background: #8a3838; }"
+        )
+        self.hide_drawer_btn.clicked.connect(self._hide_from_overlay)
+
+        ver_lbl = QLabel(f"v{APP_VERSION} · Drag header to move")
         ver_lbl.setStyleSheet("color: #9aa0a6; font-size: 10px;")
 
         for w in (self.cb_host, self.cb_autojoin, self.cb_autopw, self.cb_shots):
@@ -372,6 +392,7 @@ class OverlayWindow(QWidget):
         d_layout.addLayout(corner_row)
         d_layout.addLayout(op_row)
         d_layout.addLayout(btn_row)
+        d_layout.addWidget(self.hide_drawer_btn)
         d_layout.addWidget(self.update_status_lbl)
         d_layout.addWidget(ver_lbl)
 
@@ -406,7 +427,53 @@ class OverlayWindow(QWidget):
 
     def _toggle_manual_hide(self):
         self._manual_hidden = not self._manual_hidden
-        self._poll_game_state()
+        if not self._manual_hidden:
+            self.show()
+            self._position()
+        else:
+            self._collapse_and_hide()
+
+    def _hide_from_overlay(self):
+        self._manual_hidden = True
+        self._collapse_and_hide()
+        self.tray.showMessage("Overlay Hidden", "Double-click the NammaCompanion tray icon anytime to show it again.")
+
+    def _collapse_and_hide(self):
+        if self.expanded:
+            self.expanded = False
+            self.drawer.setVisible(False)
+            self.adjustSize()
+        self.hide()
+
+    def _on_corner_changed(self):
+        # Picking an explicit corner clears custom dragged position.
+        self.cfg["prefs"]["overlay_pos"] = None
+        self._save_prefs()
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._drag_offset = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+            event.accept()
+        else:
+            super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if self._drag_offset is not None and (event.buttons() & Qt.MouseButton.LeftButton):
+            target = event.globalPosition().toPoint() - self._drag_offset
+            self.move(target)
+            event.accept()
+        else:
+            super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if self._drag_offset is not None and event.button() == Qt.MouseButton.LeftButton:
+            self._drag_offset = None
+            pos = self.pos()
+            self.cfg["prefs"]["overlay_pos"] = [int(pos.x()), int(pos.y())]
+            cfg_mod.save_config(self.cfg)
+            event.accept()
+        else:
+            super().mouseReleaseEvent(event)
 
     def _toggle_expanded(self):
         self.expanded = not self.expanded
@@ -425,6 +492,12 @@ class OverlayWindow(QWidget):
         if not screen:
             return
         geo = screen.availableGeometry()
+        custom = self.cfg["prefs"].get("overlay_pos")
+        if isinstance(custom, list) and len(custom) == 2:
+            x = max(geo.left(), min(geo.right() - self.width(), int(custom[0])))
+            y = max(geo.top(), min(geo.bottom() - self.height(), int(custom[1])))
+            self.move(x, y)
+            return
         margin = 16
         corner = self.cfg["prefs"].get("overlay_corner", "top_right")
         x = geo.right() - self.width() - margin if "right" in corner else geo.left() + margin
@@ -463,13 +536,17 @@ class OverlayWindow(QWidget):
 
     def _poll_game_state(self):
         if not self.flags.get("overlay_enabled", True) or self._manual_hidden:
-            self.hide()
+            self._collapse_and_hide()
             return
         win = game_state.get_aoe2_window_info()
         in_game = self._is_currently_in_match()
-        should_show = win["running"] and not win["minimized"] and not in_game
-        if self.expanded:
-            should_show = True
+        if in_game:
+            # Always collapse and hide during active gameplay so it never distracts.
+            self._collapse_and_hide()
+            return
+        # Show only when AoE2 is active (or while the user is interacting with the overlay itself).
+        overlay_active = self.isActiveWindow() or self.expanded or self._drag_offset is not None
+        should_show = win["running"] and not win["minimized"] and (win["foreground"] or overlay_active)
         if should_show and not self.isVisible():
             self.show()
             self._position()
@@ -536,7 +613,7 @@ class OverlayWindow(QWidget):
             self._on_create_lobby(msg)
         elif mtype == "match_started":
             self.in_bot_match = True
-            self.hide()
+            self._collapse_and_hide()
         elif mtype == "match_ended":
             self.in_bot_match = False
             self._poll_game_state()
