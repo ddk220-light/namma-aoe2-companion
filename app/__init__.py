@@ -1,6 +1,6 @@
 """Namma AoE2 Companion package."""
 
-APP_VERSION = "0.2.4"
+APP_VERSION = "0.2.5"
 APP_NAME = "NammaCompanion"
 PROTOCOL_VERSION = 1
 

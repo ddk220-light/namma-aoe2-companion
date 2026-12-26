@@ -10,7 +10,8 @@ from . import DEFAULT_DISCOVERY_URL, DEFAULT_RELEASES_URL
 DEFAULT_PREFS = {
     "can_host": True,
     "auto_join": True,
-    "password_mode": "clipboard",  # "clipboard" | "autotype"
+    "auto_enter_password": True,
+    "password_mode": "autotype",   # "autotype" | "clipboard"
     "region": "india",             # "india" | "us"
     "color_prefs": [1, 2, 3, 4, 5, 6, 7, 8],
     "overlay_opacity": 0.65,

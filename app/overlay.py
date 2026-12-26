@@ -285,19 +285,13 @@ class OverlayWindow(QWidget):
         self.cb_autojoin.setChecked(bool(prefs.get("auto_join", True)))
         self.cb_autojoin.toggled.connect(self._save_prefs)
 
+        self.cb_autopw = QCheckBox("Auto-enter lobby password")
+        self.cb_autopw.setChecked(bool(prefs.get("auto_enter_password", True)))
+        self.cb_autopw.toggled.connect(self._save_prefs)
+
         self.cb_shots = QCheckBox("Attach AoE2-only error screenshots")
         self.cb_shots.setChecked(bool(prefs.get("screenshots_enabled", True)))
         self.cb_shots.toggled.connect(self._save_prefs)
-
-        pw_row = QHBoxLayout()
-        pw_row.addWidget(QLabel("Password:"))
-        self.pw_combo = QComboBox()
-        self.pw_combo.addItem("Copy to clipboard", "clipboard")
-        self.pw_combo.addItem("Auto-type (exp.)", "autotype")
-        idx = self.pw_combo.findData(prefs.get("password_mode", "clipboard"))
-        self.pw_combo.setCurrentIndex(max(0, idx))
-        self.pw_combo.currentIndexChanged.connect(self._save_prefs)
-        pw_row.addWidget(self.pw_combo)
 
         reg_row = QHBoxLayout()
         reg_row.addWidget(QLabel("Region:"))
@@ -370,9 +364,8 @@ class OverlayWindow(QWidget):
         ver_lbl = QLabel(f"v{APP_VERSION} · Steam AoE2: DE")
         ver_lbl.setStyleSheet("color: #9aa0a6; font-size: 10px;")
 
-        for w in (self.cb_host, self.cb_autojoin, self.cb_shots):
+        for w in (self.cb_host, self.cb_autojoin, self.cb_autopw, self.cb_shots):
             d_layout.addWidget(w)
-        d_layout.addLayout(pw_row)
         d_layout.addLayout(reg_row)
         d_layout.addLayout(col_row)
         d_layout.addLayout(col2_row)
@@ -491,8 +484,9 @@ class OverlayWindow(QWidget):
         prefs = {
             "can_host": self.cb_host.isChecked(),
             "auto_join": self.cb_autojoin.isChecked(),
+            "auto_enter_password": self.cb_autopw.isChecked(),
+            "password_mode": "autotype" if self.cb_autopw.isChecked() else "clipboard",
             "screenshots_enabled": self.cb_shots.isChecked(),
-            "password_mode": self.pw_combo.currentData(),
             "region": self.region_combo.currentData(),
             "color_prefs": order,
             "overlay_corner": self.corner_combo.currentData(),
@@ -623,19 +617,20 @@ class OverlayWindow(QWidget):
             self.tray.showMessage("NammaCompanion", f"Could not launch lobby {game_id}.")
             return
         if password:
-            pw_mode = (self.cfg.get("prefs") or {}).get("password_mode", "clipboard")
-            if pw_mode == "autotype" and self.flags.get("auto_type_password_enabled", True):
+            auto_pw = bool((self.cfg.get("prefs") or {}).get("auto_enter_password", True))
+            if auto_pw and self.flags.get("auto_type_password_enabled", True):
+                self.tray.showMessage("Joining Lobby", "Opening lobby & entering password automatically…")
                 threading.Thread(target=self._run_autotype, args=(password,), daemon=True).start()
             else:
                 self.tray.showMessage("Joining Lobby", "Password copied — press Ctrl+V then Enter when prompted.")
 
     def _run_autotype(self, password: str):
-        ok, reason = launcher.experimental_autotype_password(password)
+        ok, reason = launcher.auto_enter_password(password)
         if not ok:
             shot = game_state.capture_aoe2_client_jpeg()
             self.reporter.report_async(
                 "autotype_failed",
-                f"Experimental password auto-type failed: {reason}",
+                f"Auto-enter password failed: {reason}",
                 level="WARNING",
                 screenshot_bytes=shot,
             )

@@ -62,28 +62,109 @@ def copy_to_clipboard(text: str, app=None) -> bool:
     return False
 
 
-def experimental_autotype_password(password: str, delay_seconds: float = 5.0) -> tuple[bool, str]:
-    """Best-effort experimental password typing (gated by remote kill switch)."""
+def auto_enter_password(password: str, timeout: float = 60.0) -> tuple[bool, str]:
+    """Wait for AoE2: DE's password prompt via WinOCR, enter the password, and confirm.
+
+    Safe across any resolution/ultrawide/DPI: locates the modal text and OK/Confirm
+    button via WinOCR, never types blindly, and aborts immediately if already in lobby.
+    """
     if sys.platform != "win32":
         return False, "autotype_windows_only"
     if not password:
         return False, "empty_password"
     try:
         import pyautogui
-        from .game_state import get_aoe2_window_info
+        import win32con
+        import win32gui
+        from . import game_state, screen_ocr
     except ImportError as e:
         return False, f"missing_dep:{e}"
 
-    deadline = time.monotonic() + delay_seconds + 20.0
-    time.sleep(delay_seconds)
+    game_state.ensure_dpi_aware()
+    deadline = time.monotonic() + timeout
+    time.sleep(1.5)
+
     while time.monotonic() < deadline:
-        info = get_aoe2_window_info()
-        if info["running"] and info["foreground"] and not info["minimized"]:
+        info = game_state.get_aoe2_window_info()
+        if not info["running"] or info["minimized"]:
+            time.sleep(0.6)
+            continue
+        if not info["foreground"] and info.get("hwnd"):
             try:
+                win32gui.ShowWindow(info["hwnd"], win32con.SW_RESTORE)
+                win32gui.SetForegroundWindow(info["hwnd"])
+                time.sleep(0.25)
+            except Exception:
+                pass
+            info = game_state.get_aoe2_window_info()
+            if not info["foreground"]:
+                time.sleep(0.5)
+                continue
+
+        hits, rect = screen_ocr.ocr_aoe2_screen()
+        if not hits or not rect:
+            time.sleep(0.6)
+            continue
+
+        # Already inside the lobby? Stop immediately — no password needed.
+        if screen_ocr.find_text(hits, "leave lobby", "i'm ready", "game settings"):
+            log.info("Already in lobby screen; skipping password entry.")
+            return True, "already_in_lobby"
+
+        # Ignore Create Lobby modal ("Set Password") and Lobby Browser filter checkbox.
+        if screen_ocr.find_text(hits, "set password", "lobby name"):
+            time.sleep(0.8)
+            continue
+
+        pw_hit = screen_ocr.find_text(hits, "enter password", "lobby password", "password")
+        ok_hit = screen_ocr.find_text(hits, "confirm", "join", "ok", exact=True)
+        cancel_hit = screen_ocr.find_text(hits, "cancel", exact=True)
+
+        # Confirm this is a modal dialog (has Password + OK/Confirm/Cancel button nearby).
+        if pw_hit and (ok_hit or cancel_hit):
+            # Ignore Lobby Browser top filter bar ("Password" next to "Full Lobbies").
+            if screen_ocr.find_text(hits, "full lobbies") and not screen_ocr.find_text(hits, "enter password"):
+                time.sleep(0.6)
+                continue
+
+            btn_y = ok_hit.cy if ok_hit else cancel_hit.cy
+            # Input box sits vertically between the Password title/label and OK/Cancel buttons,
+            # centered horizontally on the modal (or directly right of the Password label).
+            if btn_y > pw_hit.cy + 30:
+                input_x = pw_hit.cx
+                input_y = (pw_hit.cy + btn_y) // 2
+            else:
+                input_x = pw_hit.right + 100
+                input_y = pw_hit.cy
+
+            log.info(
+                "Password modal detected (%r); clicking input (%d,%d) and submitting.",
+                pw_hit.text, input_x, input_y,
+            )
+            try:
+                pyautogui.click(input_x, input_y)
+                time.sleep(0.15)
+                pyautogui.hotkey("ctrl", "a")
+                pyautogui.press("backspace")
+                time.sleep(0.08)
                 pyautogui.write(password, interval=0.04)
-                pyautogui.press("enter")
-                return True, "typed"
+                time.sleep(0.15)
+                if ok_hit:
+                    pyautogui.click(ok_hit.cx, ok_hit.cy)
+                else:
+                    pyautogui.press("enter")
+                time.sleep(1.5)
+                # Verify modal closed.
+                after_hits, _ = screen_ocr.ocr_aoe2_screen()
+                if not screen_ocr.find_text(after_hits, "enter password"):
+                    return True, "submitted"
             except Exception as e:
                 return False, str(e)
-        time.sleep(0.5)
-    return False, "aoe2_not_foreground_timeout"
+
+        time.sleep(0.6)
+
+    return False, "password_modal_not_detected_timeout"
+
+
+# Backwards-compatible alias
+experimental_autotype_password = auto_enter_password
