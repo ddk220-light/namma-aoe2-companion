@@ -31,11 +31,18 @@ def run_startup_hook() -> None:
         log.warning("velopack startup hook failed: %s", e)
 
 
-def check_and_apply_update(releases_url: str, *, is_in_match: bool = False) -> dict:
+def check_and_apply_update(releases_url: str, *, is_in_match: bool = False, on_stage=None) -> dict:
     """Check GitHub Releases for a newer version. Never restarts mid-match.
 
     Returns dict: ``{status: "up_to_date"|"updated"|"deferred"|"skipped"|"error", ...}``
     """
+    def _emit(stage: str, detail: str = ""):
+        if on_stage:
+            try:
+                on_stage({"stage": stage, "detail": detail})
+            except Exception:
+                pass
+
     if not releases_url:
         return {"status": "skipped", "reason": "no_releases_url"}
     if is_in_match:
@@ -46,6 +53,7 @@ def check_and_apply_update(releases_url: str, *, is_in_match: bool = False) -> d
         return {"status": "skipped", "reason": "velopack_not_installed"}
 
     try:
+        _emit("checking", "Checking GitHub Releases…")
         source = _make_source(velopack, releases_url)
         manager = velopack.UpdateManager(source)
         info = manager.check_for_updates()
@@ -54,9 +62,11 @@ def check_and_apply_update(releases_url: str, *, is_in_match: bool = False) -> d
         target = getattr(info, "TargetFullRelease", None)
         version = getattr(target, "Version", None) if target else str(info)
         log.info("Downloading update %s from %s", version, releases_url)
+        _emit("downloading", f"Downloading v{version}…")
         manager.download_updates(info)
         if is_in_match:
             return {"status": "deferred", "version": version}
+        _emit("restarting", f"Installing v{version} & restarting…")
         manager.apply_updates_and_restart(info)
         return {"status": "updated", "version": version}
     except Exception as e:

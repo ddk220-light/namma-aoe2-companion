@@ -89,6 +89,7 @@ def _apply_win32_overlay_flags(hwnd: int, click_through: bool, exclude_capture: 
 class Bridge(QObject):
     ws_event = Signal(dict)
     ws_status = Signal(str)
+    update_stage = Signal(dict)
     update_result = Signal(dict)
 
 
@@ -204,6 +205,7 @@ class OverlayWindow(QWidget):
         # Signals
         self.bridge.ws_event.connect(self._handle_ws_event)
         self.bridge.ws_status.connect(self._handle_ws_status)
+        self.bridge.update_stage.connect(self._handle_update_stage)
         self.bridge.update_result.connect(self._handle_update_result)
 
         # Hover / click-through / auto-hide pollers
@@ -350,15 +352,20 @@ class OverlayWindow(QWidget):
         op_row.addWidget(self.op_slider)
 
         btn_row = QHBoxLayout()
-        upd_btn = QPushButton("Check update")
-        upd_btn.clicked.connect(lambda: self._check_updates_async(manual=True))
+        self.upd_btn = QPushButton("Check update")
+        self.upd_btn.clicked.connect(lambda: self._check_updates_async(manual=True))
         diag_btn = QPushButton("Send logs")
         diag_btn.clicked.connect(self.reporter.send_diagnostics_bundle)
         pair_btn = QPushButton("Pair PC")
         pair_btn.clicked.connect(self.open_pairing_dialog)
-        btn_row.addWidget(upd_btn)
+        btn_row.addWidget(self.upd_btn)
         btn_row.addWidget(diag_btn)
         btn_row.addWidget(pair_btn)
+
+        self.update_status_lbl = QLabel("")
+        self.update_status_lbl.setWordWrap(True)
+        self.update_status_lbl.setStyleSheet("color: #9aa0a6; font-size: 11px;")
+        self.update_status_lbl.setVisible(False)
 
         ver_lbl = QLabel(f"v{APP_VERSION} · Steam AoE2: DE")
         ver_lbl.setStyleSheet("color: #9aa0a6; font-size: 10px;")
@@ -372,6 +379,7 @@ class OverlayWindow(QWidget):
         d_layout.addLayout(corner_row)
         d_layout.addLayout(op_row)
         d_layout.addLayout(btn_row)
+        d_layout.addWidget(self.update_status_lbl)
         d_layout.addWidget(ver_lbl)
 
         self.drawer.setVisible(False)
@@ -648,26 +656,60 @@ class OverlayWindow(QWidget):
         self._handle_ws_status("connecting")
         self.tray.showMessage("NammaCompanion", "PC paired successfully! Connecting…")
 
+    def _set_update_ui(self, text: str, color: str = "#9aa0a6", busy: bool = False, btn_text: str = "Check update"):
+        self.upd_btn.setEnabled(not busy)
+        self.upd_btn.setText(btn_text)
+        self.update_status_lbl.setStyleSheet(f"color: {color}; font-size: 11px;")
+        self.update_status_lbl.setText(text)
+        self.update_status_lbl.setVisible(bool(text))
+        self.adjustSize()
+        self._position()
+
     def _check_updates_async(self, manual: bool = False):
+        if getattr(self, "_update_in_progress", False):
+            return
+        self._update_in_progress = True
         self._manual_update_check = bool(manual)
+        if manual:
+            self._set_update_ui("Checking for updates…", color="#f0ad4e", busy=True, btn_text="Checking…")
         releases_url = self.cfg.get("releases_url") or ""
         in_match = self._is_currently_in_match()
 
         def _work():
-            if self.cfg.get("discovery_url"):
-                d = discovery.fetch_discovery(self.cfg["discovery_url"])
-                if d:
-                    new_cfg, d_flags = discovery.apply_discovery(self.cfg, d)
-                    self.cfg.update(new_cfg)
-                    cfg_mod.save_config(self.cfg)
-                    if d_flags:
-                        self.flags.update(d_flags)
-            res = updater.check_and_apply_update(self.cfg.get("releases_url") or releases_url, is_in_match=in_match)
+            try:
+                if self.cfg.get("discovery_url"):
+                    d = discovery.fetch_discovery(self.cfg["discovery_url"])
+                    if d:
+                        new_cfg, d_flags = discovery.apply_discovery(self.cfg, d)
+                        self.cfg.update(new_cfg)
+                        cfg_mod.save_config(self.cfg)
+                        if d_flags:
+                            self.flags.update(d_flags)
+                res = updater.check_and_apply_update(
+                    self.cfg.get("releases_url") or releases_url,
+                    is_in_match=in_match,
+                    on_stage=self.bridge.update_stage.emit,
+                )
+            except Exception as e:
+                res = {"status": "error", "error": str(e)}
             self.bridge.update_result.emit(res)
 
         threading.Thread(target=_work, daemon=True).start()
 
+    def _handle_update_stage(self, info: dict):
+        stage = info.get("stage")
+        detail = info.get("detail") or ""
+        if stage == "downloading":
+            self._set_update_ui(detail, color="#5bc0de", busy=True, btn_text="Downloading…")
+            if getattr(self, "_manual_update_check", False):
+                self.tray.showMessage("NammaCompanion Update", detail)
+        elif stage == "restarting":
+            self._set_update_ui(detail, color="#27b75e", busy=True, btn_text="Restarting…")
+        elif stage == "checking" and getattr(self, "_manual_update_check", False):
+            self._set_update_ui(detail, color="#f0ad4e", busy=True, btn_text="Checking…")
+
     def _handle_update_result(self, res: dict):
+        self._update_in_progress = False
         status = res.get("status")
         manual = getattr(self, "_manual_update_check", False)
         self._manual_update_check = False
@@ -675,13 +717,37 @@ class OverlayWindow(QWidget):
             err = str(res.get("error") or "unknown")
             self.reporter.report_async("update_failed", err, level="WARNING")
             if manual:
+                self._set_update_ui(f"Update failed: {err}", color="#d9534f")
                 self.tray.showMessage("Update Check Failed", err)
-        elif status == "up_to_date" and manual:
-            self.tray.showMessage("NammaCompanion", f"You're up to date (v{APP_VERSION}).")
-        elif status == "deferred" and manual:
-            self.tray.showMessage("Update Ready", "Update will install after your current match.")
+            else:
+                self.upd_btn.setEnabled(True)
+                self.upd_btn.setText("Check update")
+        elif status == "up_to_date":
+            if manual:
+                self._set_update_ui(f"No updates available (v{APP_VERSION}).", color="#27b75e")
+                self.tray.showMessage("NammaCompanion", f"No updates available (v{APP_VERSION}).")
+            else:
+                self.upd_btn.setEnabled(True)
+                self.upd_btn.setText("Check update")
+        elif status == "deferred":
+            msg = "Update ready — will install after your current match."
+            if manual:
+                self._set_update_ui(msg, color="#f0ad4e")
+                self.tray.showMessage("Update Ready", msg)
+            else:
+                self.upd_btn.setEnabled(True)
+                self.upd_btn.setText("Check update")
+        elif status == "skipped":
+            reason = res.get("reason") or "unavailable"
+            if manual:
+                self._set_update_ui(f"Update check skipped ({reason}).", color="#9aa0a6")
+            else:
+                self.upd_btn.setEnabled(True)
+                self.upd_btn.setText("Check update")
         elif status == "updated":
-            self.tray.showMessage("Updating…", f"Restarting into v{res.get('version')}…")
+            msg = f"Restarting into v{res.get('version')}…"
+            self._set_update_ui(msg, color="#27b75e", busy=True, btn_text="Restarting…")
+            self.tray.showMessage("Updating…", msg)
 
     def _quit(self):
         self.ws.stop()
